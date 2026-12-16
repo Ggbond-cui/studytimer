@@ -16,10 +16,12 @@ func decodeMark(_ bytes: [UInt8], key: UInt8) -> String {
     String(bytes: bytes.map { $0 ^ key }, encoding: .utf8) ?? "curl"
 }
 
-/// 覆写安全基线：剔除顶层冲突键、关闭 tun、强制仅本地控制通道
+/// 覆写安全基线：剔除顶层冲突键、关闭 tun、强制仅本地控制通道、出站绑定 Wi-Fi（en0）
+/// Wi-Fi 断开时按 Fail-Closed 策略停止出站
 func sanitizeConfig(_ raw: String, sockPath: String) -> String {
     let blocked: Set<String> = ["port", "mixed-port", "socks-port", "allow-lan",
-                                "external-controller", "external-controller-unix"]
+                                "external-controller", "external-controller-unix",
+                                "interface-name"]
     var out: [String] = []
     var inTun = false
     for line in raw.components(separatedBy: "\n") {
@@ -49,6 +51,7 @@ func sanitizeConfig(_ raw: String, sockPath: String) -> String {
     mixed-port: 37219
     socks-port: 37220
     allow-lan: false
+    interface-name: en0
     external-controller: ""
     external-controller-unix: "\(sockPath)"
     # ----------------------------------
@@ -106,6 +109,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     var lineItem: NSMenuItem!
     var dockItem: NSMenuItem!
     let lineMenu = NSMenu()
+    let configMenu = NSMenu()
 
     // 线路状态（仅在主线程读写）
     var groupName: String?
@@ -124,6 +128,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     var panelDockCheck: NSButton!
     var panelLineScroll: NSScrollView!
     var panelLineStack: NSStackView!
+    var panelProfileLabel: NSTextField!
+    var panelProfilePlusBtn: NSButton!
+    var panelProfilePopup: NSPopUpButton!
+    var panelProfileDeleteBtn: NSButton!
+    // 方案行两组互斥约束：有方案 = 行占位；无方案 = 行收起、标题行直接贴状态卡
+    var cRowTop: NSLayoutConstraint!        // 方案行顶 = 状态卡底 + 12
+    var cListTop: NSLayoutConstraint!       // 标题行顶 = 方案行底 + 10
+    var cListTopEmpty: NSLayoutConstraint!  // 标题行顶 = 状态卡底 + 12（无方案时启用）
     var measuring = false   // 测速进行中：按钮显示「测速中…」并禁用防连点
 
     var resURL: URL { Bundle.main.resourceURL! }
@@ -137,6 +149,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     var sockPath: String { dataDir.appendingPathComponent(".ctl.sock").path }
     var logURL: URL { dataDir.appendingPathComponent("service.log") }
     var configURL: URL { dataDir.appendingPathComponent("config.yaml") }
+    /// 多方案目录：每个方案一份独立 YAML
+    var profilesDir: URL {
+        let d = dataDir.appendingPathComponent("profiles", isDirectory: true)
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return d
+    }
+    /// 当前激活方案名（UserDefaults 持久化）
+    var activeProfile: String {
+        get { UserDefaults.standard.string(forKey: "activeProfile") ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: "activeProfile") }
+    }
     /// 内核可执行文件：统一名 StudyTimerCore
     var coreURL: URL { resURL.appendingPathComponent("StudyTimerCore") }
     /// 程序坞显示开关（UserDefaults 持久化，默认 false = 保持隐身隐藏）
@@ -162,14 +185,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         lineItem = NSMenuItem(title: "线路", action: nil, keyEquivalent: "")
         lineItem.submenu = lineMenu
 
-        // 配置二级菜单
-        let configMenu = NSMenu()
-        let impFile = NSMenuItem(title: "导入本地文件…", action: #selector(importFile(_:)), keyEquivalent: "")
-        impFile.target = self
-        let impURL = NSMenuItem(title: "从链接导入…", action: #selector(importURL(_:)), keyEquivalent: "")
-        impURL.target = self
-        configMenu.addItem(impFile)
-        configMenu.addItem(impURL)
+        // 配置二级菜单（方案列表 + 导入/删除入口，随方案库动态重建）
+        rebuildConfigMenu()
         let configItem = NSMenuItem(title: "配置", action: nil, keyEquivalent: "")
         configItem.submenu = configMenu
 
@@ -222,6 +239,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
            !raw.contains(sockPath) {
             try? sanitizeConfig(raw, sockPath: sockPath).write(to: configURL, atomically: true, encoding: .utf8)
         }
+        // 多方案初始化：仅当方案库为空且 config.yaml 含真实节点（老用户升级）时才迁入方案库；
+        // 全新安装（空白模板，无节点）保持「无方案」干净态，不造出突兀的「默认方案」
+        // 注意：此处 config.yaml 已被上方基线覆写加了头部，不能与模板逐字节比对，按内容特征判断
+        let hasRealProxies: Bool = {
+            guard let raw = try? String(contentsOf: configURL, encoding: .utf8) else { return false }
+            return raw.contains("proxies:") && !raw.contains("proxies: []")
+        }()
+        if listProfiles().isEmpty, fm.fileExists(atPath: configURL.path), hasRealProxies {
+            try? fm.copyItem(at: configURL, to: profilesDir.appendingPathComponent("本机配置.yaml"))
+            activeProfile = "本机配置"
+        }
+        if activeProfile.isEmpty || !listProfiles().contains(activeProfile),
+           let first = listProfiles().first {
+            activeProfile = first   // 记录缺失或指向已删方案时回退到第一个
+        }
     }
 
     // MARK: - 菜单 UI
@@ -242,6 +274,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             lineItem.isEnabled = false
         }
         refreshPanel()   // 面板同步刷新（未创建时自动跳过）
+        syncProfileUI()  // 方案列表与选择栏同步（面板未创建时仅更新菜单栏）
     }
 
     func rebuildLineMenu() {
@@ -268,6 +301,139 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         lineMenu.addItem(t)
     }
 
+    // MARK: - 多方案管理
+
+    /// 列出方案库全部方案名（去后缀、按名称排序）
+    func listProfiles() -> [String] {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(atPath: profilesDir.path) else { return [] }
+        return files
+            .filter { ($0 as NSString).pathExtension.lowercased() == "yaml" }
+            .map { ($0 as NSString).deletingPathExtension }
+            .sorted()
+    }
+
+    /// 方案名净化：剔除路径分隔符与穿越片段及首尾空白，空名回退「方案」
+    func sanitizeProfileName(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        s = s.components(separatedBy: CharacterSet(charactersIn: "/\\:")).joined()
+        while s.contains("..") { s = s.replacingOccurrences(of: "..", with: "") }
+        s = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        return s.isEmpty ? "方案" : s
+    }
+
+    /// 当前生效方案名：记录缺失或指向已删方案时回退列表第一个
+    var currentProfile: String {
+        let list = listProfiles()
+        return list.contains(activeProfile) ? activeProfile : (list.first ?? "")
+    }
+
+    /// 一键切换方案：净化覆写当前配置 → 清线路缓存 → 重启内核 → 菜单与面板全量刷新
+    func switchProfile(_ name: String) {
+        let src = profilesDir.appendingPathComponent("\(name).yaml")
+        guard let raw = try? String(contentsOf: src, encoding: .utf8) else {
+            showAlert("切换失败", "方案文件不存在或无法读取")
+            return
+        }
+        do { try sanitizeConfig(raw, sockPath: sockPath).write(to: configURL, atomically: true, encoding: .utf8) }
+        catch {
+            showAlert("写入失败", error.localizedDescription)
+            return
+        }
+        activeProfile = name
+        delayCache.removeAll()
+        candidates = []
+        groupNow = nil
+        if running { stop(); start() }
+        refresh()
+        rebuildLineMenu()
+    }
+
+    /// 删除当前方案：仅多方案时允许，二次确认后删除并自动切到剩余第一个
+    @objc func deleteCurrentProfile() {
+        guard listProfiles().count > 1 else { return }
+        let cur = currentProfile
+        NSApp.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.messageText = "删除方案"
+        a.informativeText = "确定删除方案「\(cur)」？删除后无法恢复。"
+        a.addButton(withTitle: "删除")
+        a.addButton(withTitle: "取消")
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        try? FileManager.default.removeItem(at: profilesDir.appendingPathComponent("\(cur).yaml"))
+        if let next = listProfiles().first { switchProfile(next) } else { refresh() }
+    }
+
+    /// 菜单栏「配置」二级菜单动态重建：方案列表 + 导入入口 +（多方案时）删除入口
+    func rebuildConfigMenu() {
+        let list = listProfiles()
+        let cur = currentProfile
+        configMenu.removeAllItems()
+        if list.isEmpty {
+            let hint = NSMenuItem(title: "尚未导入配置", action: nil, keyEquivalent: "")
+            hint.isEnabled = false
+            configMenu.addItem(hint)
+        }
+        for name in list {
+            let it = NSMenuItem(title: name, action: #selector(pickProfile(_:)), keyEquivalent: "")
+            it.target = self
+            it.representedObject = name
+            it.state = (name == cur) ? .on : .off
+            configMenu.addItem(it)
+        }
+        configMenu.addItem(NSMenuItem.separator())
+        let impFile = NSMenuItem(title: "导入本地文件…", action: #selector(importFile(_:)), keyEquivalent: "")
+        impFile.target = self
+        let impURL = NSMenuItem(title: "从链接导入…", action: #selector(importURL(_:)), keyEquivalent: "")
+        impURL.target = self
+        configMenu.addItem(impFile)
+        configMenu.addItem(impURL)
+        if list.count > 1 {
+            configMenu.addItem(NSMenuItem.separator())
+            let del = NSMenuItem(title: "删除当前方案…", action: #selector(deleteCurrentProfile), keyEquivalent: "")
+            del.target = self
+            configMenu.addItem(del)
+        }
+    }
+
+    /// 方案 UI 双端同步：菜单栏二级菜单与面板选择栏共享同一数据源；无方案时整行收起
+    func syncProfileUI() {
+        rebuildConfigMenu()
+        guard let popup = panelProfilePopup, cRowTop != nil else { return }
+        let has = !listProfiles().isEmpty
+        panelProfileLabel?.isHidden = !has
+        panelProfilePopup?.isHidden = !has
+        panelProfilePlusBtn?.isHidden = !has
+        panelProfileDeleteBtn?.isHidden = !has
+        // 两组纵向互斥约束先断后合，避免短暂共存产生冲突
+        if has {
+            cListTopEmpty.isActive = false
+            cRowTop.isActive = true
+            cListTop.isActive = true
+        } else {
+            cRowTop.isActive = false
+            cListTop.isActive = false
+            cListTopEmpty.isActive = true
+        }
+        let list = listProfiles()
+        if popup.itemTitles != list {
+            popup.removeAllItems()
+            popup.addItems(withTitles: list)
+        }
+        popup.selectItem(withTitle: currentProfile)
+        panelProfileDeleteBtn?.isEnabled = list.count > 1
+    }
+
+    @objc func pickProfile(_ sender: NSMenuItem) {
+        guard let name = sender.representedObject as? String else { return }
+        switchProfile(name)
+    }
+
+    @objc func profilePopupChanged(_ sender: NSPopUpButton) {
+        guard let name = sender.titleOfSelectedItem else { return }
+        switchProfile(name)
+    }
+
     // MARK: - 控制面板窗口
 
     /// 弹出并激活控制面板（Dock 点击 / 菜单栏「打开面板」共用）
@@ -285,9 +451,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         return false
     }
 
-    /// 构建控制面板：360×460，顶部状态卡片 + 中部线路列表 + 底部操作栏
+    /// 构建控制面板：360×480，顶部状态卡片 + 方案选择栏 + 中部线路列表 + 底部操作栏
     func buildPanel() {
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 460),
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 480),
                          styleMask: [.titled, .closable, .miniaturizable],   // 不可拉伸变形
                          backing: .buffered, defer: false)
         w.title = "StudyTimer"
@@ -295,7 +461,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         w.delegate = self
         panel = w
 
-        let content = NSView(frame: NSRect(x: 0, y: 0, width: 360, height: 460))
+        let content = NSView(frame: NSRect(x: 0, y: 0, width: 360, height: 480))
         w.contentView = content
 
         // —— 顶部状态卡片：指示灯 + 状态文字 + 当前线路 / 主操作按钮 ——
@@ -319,6 +485,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         panelToggleBtn.bezelStyle = .rounded
         panelToggleBtn.bezelColor = .controlAccentColor
         panelToggleBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        // —— 方案选择栏：当前方案标签 + 下拉一键切换 + 加号导入 + 删除小按钮（无方案时整行收起）——
+        panelProfileLabel = NSTextField(labelWithString: "当前方案")
+        panelProfileLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        panelProfileLabel.setContentHuggingPriority(.required, for: .horizontal)
+        panelProfileLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        panelProfilePopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        panelProfilePopup.target = self
+        panelProfilePopup.action = #selector(profilePopupChanged(_:))
+        panelProfilePlusBtn = NSButton(title: "＋", target: self, action: #selector(importChoices(_:)))
+        panelProfilePlusBtn.bezelStyle = .rounded
+        panelProfilePlusBtn.controlSize = .small
+        panelProfilePlusBtn.toolTip = "导入配置"
+        panelProfileDeleteBtn = NSButton(title: "删除", target: self, action: #selector(deleteCurrentProfile))
+        panelProfileDeleteBtn.bezelStyle = .rounded
+        panelProfileDeleteBtn.controlSize = .small
+        panelProfileDeleteBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         // —— 中部标题行：可用线路 / 刷新测速 ——
         let listTitle = NSTextField(labelWithString: "可用线路")
@@ -344,17 +527,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         panelLineStack.translatesAutoresizingMaskIntoConstraints = false
         panelLineScroll.documentView = panelLineStack
 
-        // —— 底部操作栏：导入按钮 + 程序坞复选框 ——
-        let fileBtn = NSButton(title: "导入本地文件…", target: self, action: #selector(importFile(_:)))
-        let urlBtn = NSButton(title: "从链接导入…", target: self, action: #selector(importURL(_:)))
-        fileBtn.bezelStyle = .rounded
-        urlBtn.bezelStyle = .rounded
-        fileBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
-        urlBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
-        let btnRow = NSStackView(views: [fileBtn, urlBtn])
-        btnRow.orientation = .horizontal
-        btnRow.spacing = 10
-        btnRow.distribution = .fillEqually
+        // —— 底部：仅程序坞复选框（导入入口收进方案行「＋」与菜单栏「配置」，不做常驻大按钮）——
         panelDockCheck = NSButton(checkboxWithTitle: "在程序坞中显示", target: self, action: #selector(toggleDock))
         panelDockCheck.state = showInDock ? .on : .off
 
@@ -362,7 +535,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         card.addSubview(info)
         card.addSubview(panelToggleBtn)
         [info, panelToggleBtn].forEach { $0.translatesAutoresizingMaskIntoConstraints = false }
-        [card, listTitle, panelSpeedBtn, panelLineScroll, btnRow, panelDockCheck].forEach {
+        [card, panelProfileLabel, panelProfilePopup, panelProfilePlusBtn, panelProfileDeleteBtn,
+         listTitle, panelSpeedBtn, panelLineScroll, panelDockCheck].forEach {
             content.addSubview($0)
             $0.translatesAutoresizingMaskIntoConstraints = false
         }
@@ -370,7 +544,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         NSLayoutConstraint.activate([
             // 内容视图固定尺寸：防止非 resizable 窗口被 Auto Layout 压扁
             content.widthAnchor.constraint(equalToConstant: 360),
-            content.heightAnchor.constraint(equalToConstant: 460),
+            content.heightAnchor.constraint(equalToConstant: 480),
             // 状态卡片
             card.topAnchor.constraint(equalTo: content.topAnchor, constant: 16),
             card.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
@@ -383,33 +557,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             panelToggleBtn.heightAnchor.constraint(equalToConstant: 30),
             panelToggleBtn.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -14),
             panelToggleBtn.centerYAnchor.constraint(equalTo: card.centerYAnchor),
+            // 方案选择栏（纵向占位由 cRowTop/cListTop 与 cListTopEmpty 两组互斥约束控制）
+            panelProfileLabel.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 17),
+            panelProfilePopup.leadingAnchor.constraint(equalTo: panelProfileLabel.trailingAnchor, constant: 8),
+            panelProfilePopup.centerYAnchor.constraint(equalTo: panelProfileLabel.centerYAnchor),
+            panelProfilePopup.trailingAnchor.constraint(lessThanOrEqualTo: panelProfilePlusBtn.leadingAnchor, constant: -8),
+            panelProfilePlusBtn.centerYAnchor.constraint(equalTo: panelProfileLabel.centerYAnchor),
+            panelProfileDeleteBtn.leadingAnchor.constraint(equalTo: panelProfilePlusBtn.trailingAnchor, constant: 8),
+            panelProfileDeleteBtn.centerYAnchor.constraint(equalTo: panelProfileLabel.centerYAnchor),
+            panelProfileDeleteBtn.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
             // 标题行
             listTitle.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 17),
-            listTitle.topAnchor.constraint(equalTo: card.bottomAnchor, constant: 16),
             panelSpeedBtn.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
             panelSpeedBtn.centerYAnchor.constraint(equalTo: listTitle.centerYAnchor),
             panelSpeedBtn.topAnchor.constraint(greaterThanOrEqualTo: card.bottomAnchor, constant: 6),
-            // 滚动列表
+            // 滚动列表（底部直接压到程序坞复选框，导入不再占常驻按钮位）
             panelLineScroll.topAnchor.constraint(equalTo: listTitle.bottomAnchor, constant: 10),
             panelLineScroll.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
             panelLineScroll.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
-            panelLineScroll.bottomAnchor.constraint(equalTo: btnRow.topAnchor, constant: -12),
+            panelLineScroll.bottomAnchor.constraint(equalTo: panelDockCheck.topAnchor, constant: -12),
             // 列表内容仅锁 top/leading/trailing/width：内容少不拉伸、内容多可滚动
             panelLineStack.topAnchor.constraint(equalTo: clip.topAnchor),
             panelLineStack.leadingAnchor.constraint(equalTo: clip.leadingAnchor),
             panelLineStack.trailingAnchor.constraint(equalTo: clip.trailingAnchor),
             panelLineStack.widthAnchor.constraint(equalTo: clip.widthAnchor),
-            // 底部操作栏
-            btnRow.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
-            btnRow.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
-            btnRow.bottomAnchor.constraint(equalTo: panelDockCheck.topAnchor, constant: -10),
             panelDockCheck.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 14),
             panelDockCheck.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -14),
         ])
-        w.setContentSize(NSSize(width: 360, height: 460))
+        // 方案行纵向约束二选一：默认「有方案」组；「无方案」组先建好不启用，由 syncProfileUI 切换
+        panelProfilePopup.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        panelProfilePlusBtn.setContentHuggingPriority(.required, for: .horizontal)
+        panelProfileDeleteBtn.setContentHuggingPriority(.required, for: .horizontal)
+        cRowTop = panelProfileLabel.topAnchor.constraint(equalTo: card.bottomAnchor, constant: 12)
+        cListTop = listTitle.topAnchor.constraint(equalTo: panelProfileLabel.bottomAnchor, constant: 10)
+        cListTopEmpty = listTitle.topAnchor.constraint(equalTo: card.bottomAnchor, constant: 12)
+        cRowTop.isActive = true
+        cListTop.isActive = true
+        w.setContentSize(NSSize(width: 360, height: 480))
         w.center()
         rebuildLineRows()
         updateSpeedButton()
+        syncProfileUI()   // 面板选择栏初始填充与选中
         refreshPanel()
     }
 
@@ -418,9 +606,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         guard panel != nil else { return }
         panelDot.image = dotImage(running ? .systemGreen : .systemGray)
         panelTitle.stringValue = running ? "专注中" : "已暂停"
-        // 尚未导入配置（无候选线路或仅剩直连）时给出友好引导，不报错不崩溃
-        let blank = candidates.isEmpty || (candidates.count == 1 && candidates[0] == "DIRECT")
-        panelSub.stringValue = blank ? "尚未导入配置，请在下方导入"
+        // 从未导入配置时提示去列表区导入；其余照常显示当前线路
+        panelSub.stringValue = listProfiles().isEmpty ? "尚未导入配置"
             : (running ? (groupNow.map { "当前线路：\($0)" } ?? "当前线路：…") : "当前线路：—")
         panelToggleBtn.attributedTitle = NSAttributedString(
             string: running ? "暂停" : "开始",
@@ -441,10 +628,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         guard let stack = panelLineStack else { return }
         stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         guard !candidates.isEmpty else {
-            let empty = NSTextField(labelWithString: running ? "加载中…" : "开始后加载线路")
-            empty.font = .systemFont(ofSize: 11)
-            empty.textColor = .secondaryLabelColor
-            stack.addArrangedSubview(empty)
+            if listProfiles().isEmpty {
+                // 从未导入过配置：列表区给一个低调的一次性入口（导入仅作首启设置）
+                let hint = NSTextField(labelWithString: "尚未导入配置")
+                hint.font = .systemFont(ofSize: 11)
+                hint.textColor = .secondaryLabelColor
+                let btn = NSButton(title: "导入配置…", target: self, action: #selector(importChoices(_:)))
+                btn.bezelStyle = .rounded
+                btn.controlSize = .small
+                let col = NSStackView(views: [hint, btn])
+                col.orientation = .vertical
+                col.alignment = .centerX
+                col.spacing = 8
+                stack.addArrangedSubview(col)
+            } else {
+                let empty = NSTextField(labelWithString: running ? "加载中…" : "开始后加载线路")
+                empty.font = .systemFont(ofSize: 11)
+                empty.textColor = .secondaryLabelColor
+                stack.addArrangedSubview(empty)
+            }
             return
         }
         for name in candidates { stack.addArrangedSubview(makeLineRow(name)) }
@@ -679,6 +881,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     // MARK: - 配置导入
 
+    /// 「＋」与空态按钮共用：弹出二选一小菜单（本地文件 / 链接），导入入口保持低调
+    @objc func importChoices(_ sender: NSButton) {
+        NSApp.activate(ignoringOtherApps: true)
+        let m = NSMenu()
+        let f = NSMenuItem(title: "导入本地文件…", action: #selector(importFile(_:)), keyEquivalent: "")
+        f.target = self
+        let u = NSMenuItem(title: "从链接导入…", action: #selector(importURL(_:)), keyEquivalent: "")
+        u.target = self
+        [f, u].forEach { m.addItem($0) }
+        m.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
+    }
+
     @objc func importFile(_ sender: Any?) {
         NSApp.activate(ignoringOtherApps: true)
         let panel = NSOpenPanel()
@@ -689,7 +903,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         panel.allowedContentTypes = types
         guard panel.runModal() == .OK, let url = panel.url,
               let raw = try? String(contentsOf: url, encoding: .utf8) else { return }
-        applyConfig(raw)
+        // 取原文件名（去扩展名）净化后作为方案名
+        applyConfig(raw, profileName: sanitizeProfileName(url.deletingPathExtension().lastPathComponent))
     }
 
     @objc func importURL(_ sender: Any?) {
@@ -697,25 +912,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let alert = NSAlert()
         alert.messageText = "从链接导入"
         alert.informativeText = "粘贴以 http:// 或 https:// 开头的链接"
-        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
-        input.placeholderString = "https://…"
+        // 垂直双输入框：第一行方案名称（可选），第二行配置链接
+        let nameInput = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        nameInput.placeholderString = "方案名称（可选，留空自动命名）"
+        let urlInput = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        urlInput.placeholderString = "https://…"
         if let s = NSPasteboard.general.string(forType: .string) {
             let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
-            if t.hasPrefix("http") { input.stringValue = t }   // 剪贴板有链接则预填
+            if t.hasPrefix("http") { urlInput.stringValue = t }   // 剪贴板有链接则预填
         }
-        alert.accessoryView = input
+        let rows = NSStackView(views: [nameInput, urlInput])
+        rows.orientation = .vertical
+        rows.spacing = 8
+        alert.accessoryView = rows
         alert.addButton(withTitle: "导入")
         alert.addButton(withTitle: "取消")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        let url = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let url = urlInput.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard url.hasPrefix("http") else {
             showAlert("链接无效", "需要以 http:// 或 https:// 开头")
             return
         }
+        // 方案名留空：自动取链接 host，仍取不到则用通用名
+        let typed = nameInput.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = sanitizeProfileName(typed.isEmpty ? (URL(string: url)?.host ?? "链接方案") : typed)
         DispatchQueue.global().async {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
-            // 订阅服务端按 UA 识别客户端并返回 YAML；该标识以密文字节 + 运行时异或构造，源码与二进制均不落明文
+            // 配置服务端按 UA 识别客户端并返回 YAML；该标识以密文字节 + 运行时异或构造，源码与二进制均不落明文
             let clientMark = decodeMark([0x19, 0x36, 0x3b, 0x29, 0x32, 0x74, 0x17, 0x3f, 0x2e, 0x3b], key: 0x5a)
             p.arguments = ["-fsSL", "--max-time", "20", "-A", clientMark, url]
             let out = Pipe()
@@ -730,13 +954,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                     self.showAlert("拉取失败", "无法获取链接内容，请检查网络或链接有效性")
                     return
                 }
-                self.applyConfig(raw)
+                self.applyConfig(raw, profileName: name)
             }
         }
     }
 
-    /// 强制安全基线 → 内核 -t 校验 → 备份原子替换 → 重启内核
-    func applyConfig(_ raw: String) {
+    /// 强制安全基线 → 内核 -t 校验 → 备份原子替换 + 存入方案库 → 重启内核
+    func applyConfig(_ raw: String, profileName: String) {
+        let profileName = sanitizeProfileName(profileName)   // 入口兜底净化
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.contains("proxies:") || trimmed.contains("proxy-groups:") || trimmed.contains("rules:") else {
             showAlert("格式不支持", "请提供 YAML 格式配置（不支持纯节点列表链接）")
@@ -782,14 +1007,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 DispatchQueue.main.async { self.showAlert("替换失败", error.localizedDescription) }
                 return
             }
+            // 校验通过的净化配置同步存入方案库（同名列覆盖为最新）
+            let profDir = dir.appendingPathComponent("profiles", isDirectory: true)
+            try? fm.createDirectory(at: profDir, withIntermediateDirectories: true)
+            let prof = profDir.appendingPathComponent("\(profileName).yaml")
+            try? fm.removeItem(at: prof)
+            try? fm.copyItem(at: cfg, to: prof)
             DispatchQueue.main.async {
                 self.delayCache.removeAll()
                 self.candidates = []
                 self.groupNow = nil
+                self.activeProfile = profileName
                 if wasRunning { self.stop(); self.start() }
                 self.refresh()
                 self.rebuildLineMenu()
-                self.showAlert("导入成功", wasRunning ? "新配置已生效，线路列表已刷新" : "新配置已保存，开始后生效")
+                self.showAlert("导入成功", wasRunning ? "方案「\(profileName)」已生效，线路列表已刷新" : "方案「\(profileName)」已保存，开始后生效")
             }
         }
     }
