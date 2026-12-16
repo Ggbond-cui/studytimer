@@ -44,6 +44,16 @@ scripts/build-release.sh
 
 在临时目录组装全新 `StudyTimer.app`：包内只放空白模板配置（零个人信息），使用 ad-hoc 签名（他人电脑可直接校验），产物为 `dist/StudyTimer-1.0-arm64.dmg`。
 
+## 观测面板（随用随起）
+
+App 本身不常驻任何面板端口，保持最小暴露面。需要排查时临时起桥：
+
+```bash
+st-panel            # 等价于 python3 tools/st-panel.py，Ctrl+C 即关
+```
+
+桥把 unix 控制 socket（`.ctl.sock`）与本地 metacubexd 面板（`~/.local/share/st-panel/panel`）伺服在同一个回环端口 `127.0.0.1:37221`，仅本机可见；退出后端口与进程全部消失。首次打开在面板设置页填后端地址 `http://127.0.0.1:37221`（密钥留空），之后浏览器会记住。面板资产为 MetaCubeXD 官方 release 静态文件，更新方式：下载新 `compressed-dist.tgz` 解压覆盖该目录。
+
 ## 目录结构
 
 ```
@@ -55,5 +65,6 @@ resources/geosite.dat           Geo 数据（不入库）
 resources/config.template.yaml  脱敏空白配置模板
 scripts/build-local.sh          本机一键更新
 scripts/build-release.sh        一键生成分发 DMG
+tools/st-panel.py               观测面板桥（随用随起，标准库零依赖）
 dist/                           构建产物（不入库）
 ```
