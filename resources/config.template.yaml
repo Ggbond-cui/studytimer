@@ -1,0 +1,20 @@
+# StudyTimer 空白配置模板：仅含安全基线与直连规则，零个人节点信息
+# 正常使用请通过菜单「配置 → 导入本地文件 / 从链接导入」导入自己的 YAML
+
+mixed-port: 37219
+socks-port: 37220
+allow-lan: false
+mode: rule
+log-level: warning
+external-controller: ""
+
+proxies: []
+
+proxy-groups:
+  - name: DEFAULT
+    type: select
+    proxies:
+      - DIRECT
+
+rules:
+  - MATCH,DIRECT

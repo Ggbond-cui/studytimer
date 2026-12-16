@@ -1,0 +1,7 @@
+.DS_Store
+dist/
+*.bak
+resources/StudyTimerCore
+resources/*.metadb
+resources/*.dat
+resources/config.yaml

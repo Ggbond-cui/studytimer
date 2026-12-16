@@ -1,0 +1,59 @@
+# StudyTimer
+
+极简 macOS 菜单栏专注计时器，附带本地网络线路管理。单实例互斥、矢量菜单栏双态图标、360×460 控制面板、退出时自动恢复系统网络设置。
+
+## 功能
+
+- 菜单栏专注计时双态图标（专注中 / 已暂停），可一键暂停与恢复
+- 内嵌本地网络内核，经 Unix Socket 控制，不开放网络端口
+- 一键测速与线路切换（菜单栏与面板共用数据源）
+- 配置导入（本地文件 / 链接），导入时自动附加安全基线并做内核校验
+- 程序坞显示开关（默认纯菜单栏，需要时再显示）
+- 自动适配所有活跃网络服务（Wi-Fi、以太网、扩展坞、雷电链路等）
+
+## 安装
+
+1. 双击 `dist/StudyTimer-1.0-arm64.dmg`，将 StudyTimer 拖入「应用程序」；
+2. 首次打开若提示「无法验证开发者」，在终端执行：
+
+   ```bash
+   xattr -cr /Applications/StudyTimer.app
+   ```
+
+   然后再打开即可。
+
+## 导入配置
+
+首次启动为空白模板（仅直连），面板会提示「尚未导入配置，请在下方导入」。
+
+点击菜单栏图标 →「配置」→「导入本地文件…」或「从链接导入…」，导入自己的 YAML 配置后即可选择线路。个人配置保存在 `~/Library/Application Support/StudyTimer/config.yaml`，与应用包分离，更新应用不影响配置。
+
+## 本地构建（更新本机已安装版本）
+
+```bash
+scripts/build-local.sh
+```
+
+编译 `src/main.swift` 并同步资源到 `/Applications/StudyTimer.app`，随后以本机证书 `cui-local-dev` 重签；`StudyTimerCore` 会先独立重签，确保其 SHA-256 哈希与公开发布版不同。脚本不会改动个人配置文件。
+
+## 打包分发（生成给别人用的 DMG）
+
+```bash
+scripts/build-release.sh
+```
+
+在临时目录组装全新 `StudyTimer.app`：包内只放空白模板配置（零个人信息），使用 ad-hoc 签名（他人电脑可直接校验），产物为 `dist/StudyTimer-1.0-arm64.dmg`。
+
+## 目录结构
+
+```
+src/main.swift                  主程序（Swift 单文件，AppKit）
+assets/                         Info.plist 与应用图标
+resources/StudyTimerCore        本地内核（不入库）
+resources/geoip.metadb          Geo 数据（不入库）
+resources/geosite.dat           Geo 数据（不入库）
+resources/config.template.yaml  脱敏空白配置模板
+scripts/build-local.sh          本机一键更新
+scripts/build-release.sh        一键生成分发 DMG
+dist/                           构建产物（不入库）
+```
