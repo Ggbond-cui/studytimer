@@ -33,6 +33,7 @@ cp "$ASSETS/AppIconV2.icns" "$APP/Resources/AppIconV2.icns"
 cp "$RES/StudyTimerCore" "$APP/Resources/StudyTimerCore"
 cp "$RES/geoip.metadb" "$APP/Resources/geoip.metadb"
 cp "$RES/geosite.dat" "$APP/Resources/geosite.dat"
+cp "$REPO/tools/st-panel.py" "$APP/Resources/st-panel.py"
 cp "$RES/config.template.yaml" "$APP/Resources/config.yaml"
 
 echo "==> ad-hoc 签名（先内核后整包，内核哈希与公开版差异化）"

@@ -8,6 +8,9 @@
 - 内嵌本地网络内核，经 Unix Socket 控制，不开放网络端口
 - 一键测速与线路切换（菜单栏与面板共用数据源）
 - 配置导入（本地文件 / 链接），导入时自动附加安全基线并做内核校验
+- 更新配置链接（配置菜单，仅手动触发；来源链接本地记录，无任何定时器）
+- 打开诊断面板（配置菜单，随用随起的本地桥，退出即消失）
+- 内核升级检查脚本 `tools/check-kernel-update.sh`（手动运行，只比对版本提示，不自动替换）
 - 程序坞显示开关（默认纯菜单栏，需要时再显示）
 - 自动适配所有活跃网络服务（Wi-Fi、以太网、扩展坞、雷电链路等）
 
@@ -46,7 +49,7 @@ scripts/build-release.sh
 
 ## 观测面板（随用随起）
 
-App 本身不常驻任何面板端口，保持最小暴露面。需要排查时临时起桥：
+App 本身不常驻任何面板端口，保持最小暴露面。入口有两种：菜单「配置」→「打开诊断面板」（App 内起桥，随用随起），或终端临时起桥：
 
 ```bash
 st-panel            # 等价于 python3 tools/st-panel.py，Ctrl+C 即关
@@ -66,5 +69,6 @@ resources/config.template.yaml  脱敏空白配置模板
 scripts/build-local.sh          本机一键更新
 scripts/build-release.sh        一键生成分发 DMG
 tools/st-panel.py               观测面板桥（随用随起，标准库零依赖）
+tools/check-kernel-update.sh    内核升级检查（手动运行，仅比对版本）
 dist/                           构建产物（不入库）
 ```

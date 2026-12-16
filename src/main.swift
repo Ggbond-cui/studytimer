@@ -110,6 +110,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     var dockItem: NSMenuItem!
     let lineMenu = NSMenu()
     let configMenu = NSMenu()
+    var panelProc: Process?   // 诊断面板桥（st-panel.py）子进程，随用随起
 
     // 线路状态（仅在主线程读写）
     var groupName: String?
@@ -304,6 +305,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     // MARK: - 多方案管理
 
     /// 列出方案库全部方案名（去后缀、按名称排序）
+    /// 方案订阅链接记录（subscription-urls.json：方案名 -> URL），供「更新配置链接」手动拉取。
+    /// 仅手动触发使用，App 内无任何定时器（不产生周期性出网特征）
+    var subURLFile: URL { dataDir.appendingPathComponent("subscription-urls.json") }
+
+    func loadSubURLs() -> [String: String] {
+        guard let d = try? Data(contentsOf: subURLFile),
+              let o = try? JSONSerialization.jsonObject(with: d) as? [String: String] else { return [:] }
+        return o
+    }
+
+    func saveSubURL(_ url: String, for name: String) {
+        var m = loadSubURLs()
+        m[name] = url
+        if let d = try? JSONSerialization.data(withJSONObject: m) {
+            try? d.write(to: subURLFile, options: .atomic)
+        }
+    }
+
+    func dropSubURL(for name: String) {
+        var m = loadSubURLs()
+        guard m.removeValue(forKey: name) != nil else { return }
+        if let d = try? JSONSerialization.data(withJSONObject: m) {
+            try? d.write(to: subURLFile, options: .atomic)
+        }
+    }
+
     func listProfiles() -> [String] {
         let fm = FileManager.default
         guard let files = try? fm.contentsOfDirectory(atPath: profilesDir.path) else { return [] }
@@ -361,7 +388,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         a.addButton(withTitle: "取消")
         guard a.runModal() == .alertFirstButtonReturn else { return }
         try? FileManager.default.removeItem(at: profilesDir.appendingPathComponent("\(cur).yaml"))
+        dropSubURL(for: cur)   // 同步清理订阅链接记录
         if let next = listProfiles().first { switchProfile(next) } else { refresh() }
+    }
+
+    /// 手动更新当前方案的订阅：与「从链接导入」同一条网络路径，无定时器
+    @objc func updateSubscription(_ sender: Any?) {
+        let name = currentProfile
+        guard let url = loadSubURLs()[name], url.hasPrefix("http") else {
+            showAlert("无链接记录", "当前方案不是从链接导入的，无法更新")
+            return
+        }
+        fetchAndApply(url: url, profileName: name)
+    }
+
+    /// 打开诊断面板：随用随起 st-panel 桥（仅回环口，退出即消失），已在跑则先重启
+    @objc func openDiagPanel(_ sender: Any?) {
+        guard FileManager.default.fileExists(atPath: NSHomeDirectory() + "/.local/share/st-panel/panel/index.html") else {
+            showAlert("面板资产缺失", "未找到 ~/.local/share/st-panel/panel，请先按 README 安装面板静态资产")
+            return
+        }
+        if let old = panelProc, old.isRunning {
+            old.terminate()
+            old.waitUntilExit()
+        }
+        guard let res = Bundle.main.resourcePath else { return }
+        let script = URL(fileURLWithPath: res).appendingPathComponent("st-panel.py")
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        p.arguments = [script.path]
+        p.standardOutput = Pipe()
+        p.standardError = Pipe()
+        do { try p.run() } catch {
+            showAlert("启动失败", error.localizedDescription)
+            return
+        }
+        panelProc = p
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+            NSWorkspace.shared.open(URL(string: "http://127.0.0.1:37221/")!)
+        }
     }
 
     /// 菜单栏「配置」二级菜单动态重建：方案列表 + 导入入口 +（多方案时）删除入口
@@ -388,6 +453,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         impURL.target = self
         configMenu.addItem(impFile)
         configMenu.addItem(impURL)
+        if loadSubURLs()[cur] != nil {
+            let upd = NSMenuItem(title: "更新配置链接", action: #selector(updateSubscription(_:)), keyEquivalent: "")
+            upd.target = self
+            configMenu.addItem(upd)   // 仅从链接导入过的方案才显示
+        }
+        let diag = NSMenuItem(title: "打开诊断面板", action: #selector(openDiagPanel(_:)), keyEquivalent: "")
+        diag.target = self
+        configMenu.addItem(diag)
         if list.count > 1 {
             configMenu.addItem(NSMenuItem.separator())
             let del = NSMenuItem(title: "删除当前方案…", action: #selector(deleteCurrentProfile), keyEquivalent: "")
@@ -936,6 +1009,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         // 方案名留空：自动取链接 host，仍取不到则用通用名
         let typed = nameInput.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let name = sanitizeProfileName(typed.isEmpty ? (URL(string: url)?.host ?? "链接方案") : typed)
+        saveSubURL(url, for: name)   // 记录来源链接，供「更新配置链接」手动拉取
+        fetchAndApply(url: url, profileName: name)
+    }
+
+    /// curl 拉取订阅配置 → applyConfig（sanitize + 内核校验 + 原子替换）。
+    /// 仅由导入/手动更新触发，App 无定时器，不产生周期性出网
+    func fetchAndApply(url: String, profileName: String) {
         DispatchQueue.global().async {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
@@ -954,7 +1034,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                     self.showAlert("拉取失败", "无法获取链接内容，请检查网络或链接有效性")
                     return
                 }
-                self.applyConfig(raw, profileName: name)
+                self.applyConfig(raw, profileName: profileName)
             }
         }
     }

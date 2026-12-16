@@ -28,6 +28,7 @@ cp "$ICNS" "$APP/Contents/Resources/AppIconV2.icns"
 cp "$RES/StudyTimerCore" "$APP/Contents/Resources/StudyTimerCore"
 cp "$RES/geoip.metadb" "$APP/Contents/Resources/geoip.metadb"
 cp "$RES/geosite.dat" "$APP/Contents/Resources/geosite.dat"
+cp "$REPO/tools/st-panel.py" "$APP/Contents/Resources/st-panel.py"
 
 echo "==> 清理冗余资源"
 for junk in ASN.mmdb country.mmdb StudyTimer.icns; do
